@@ -26,7 +26,6 @@ import com.intellij.openapi.progress.Task;
 import com.intellij.openapi.progress.util.BackgroundTaskUtil;
 import com.intellij.openapi.progress.util.ProgressWindow;
 import com.intellij.openapi.project.Project;
-import com.intellij.openapi.util.Disposer;
 import com.intellij.openapi.util.Key;
 import com.intellij.openapi.util.SystemInfo;
 import com.intellij.openapi.vfs.VirtualFile;
@@ -45,6 +44,8 @@ import org.antlr.intellij.plugin.parsing.RunANTLROnGrammarFile;
 import org.antlr.intellij.plugin.preview.PreviewPanel;
 import org.antlr.intellij.plugin.preview.PreviewState;
 import org.antlr.intellij.plugin.profiler.ProfilerPanel;
+import org.antlr.intellij.plugin.configdialogs.ANTLRv4GrammarProperties;
+import org.antlr.intellij.plugin.configdialogs.ANTLRv4GrammarPropertiesStore;
 import org.antlr.v4.parse.ANTLRParser;
 import org.antlr.v4.tool.Grammar;
 import org.antlr.v4.tool.LexerGrammar;
@@ -55,7 +56,8 @@ import java.io.File;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** This object is the controller for the ANTLR plug-in. It receives
  *  events and can send them on to its contained components. For example,
@@ -95,6 +97,32 @@ public class ANTLRv4PluginController implements ProjectComponent {
 	private ProgressIndicator parsingProgressIndicator;
 
 	private final Map<String, Long> grammarFileMods = new HashMap<>();
+
+	// Performance optimization fields
+	private final Map<String, Timer> fileUpdateTimers = new HashMap<>();
+	private final AtomicInteger pendingUpdates = new AtomicInteger(0);
+	private volatile long lastBatchTime = 0;
+	private static final long BATCH_WINDOW = 1000; // Operations performed within 1 second are considered a batch
+	private final Map<String, GrammarCacheEntry> grammarCache = new ConcurrentHashMap<>();
+
+	static class GrammarCacheEntry {
+		final Grammar grammar;
+		final LexerGrammar lexerGrammar;
+		final long lastModified;
+		final long fileSize;
+		
+		GrammarCacheEntry(Grammar g, LexerGrammar lg, long modified, long size) {
+			this.grammar = g;
+			this.lexerGrammar = lg;
+			this.lastModified = modified;
+			this.fileSize = size;
+		}
+		
+		boolean isValid(VirtualFile file) {
+			return lastModified == file.getModificationCount() && 
+				   fileSize == file.getLength();
+		}
+	}
 
 	public ANTLRv4PluginController(Project project) {
 		this.project = project;
@@ -274,7 +302,6 @@ public class ANTLRv4PluginController implements ProjectComponent {
 	}
 
 	public void grammarFileSavedEvent(VirtualFile grammarFile) {
-
 		Long modCount = grammarFile.getModificationCount();
 		String grammarFilePath = grammarFile.getPath();
 
@@ -283,14 +310,25 @@ public class ANTLRv4PluginController implements ProjectComponent {
 		}
 
 		grammarFileMods.put(grammarFilePath, modCount);
+		pendingUpdates.incrementAndGet();
+		lastBatchTime = System.currentTimeMillis();
 
 		LOG.info("grammarFileSavedEvent "+grammarFilePath+" "+project.getName());
-		updateGrammarObjectsFromFile(grammarFile, true); // force reload
-		if ( previewPanel!=null ) {
-			previewPanel.grammarFileSaved(grammarFile);
-		}
-		else {
-			LOG.error("grammarFileSavedEvent called before preview panel created");
+
+		// Get performance settings
+		ANTLRv4GrammarProperties properties = ANTLRv4GrammarPropertiesStore.getGrammarProperties(project, grammarFile);
+		
+		if (properties.isEnableBatchProcessing() && isBatchOperation(properties.getBatchThreshold())) {
+			// Batch operation: delayed processing
+			scheduleGrammarUpdate(grammarFile, properties);
+		} else {
+			// Single-file operation: process synchronously to ensure compatibility
+			updateGrammarObjectsFromFile(grammarFile, true);
+			pendingUpdates.decrementAndGet();
+			
+			if (previewPanel != null && (!properties.isDisablePreviewDuringBatch() || !isBatchOperation(properties.getBatchThreshold()))) {
+				previewPanel.grammarFileSaved(grammarFile);
+			}
 		}
 	}
 
@@ -419,18 +457,36 @@ public class ANTLRv4PluginController implements ProjectComponent {
 	private String updateGrammarObjectsFromFile_(VirtualFile grammarFile) {
 		String grammarFileName = grammarFile.getPath();
 		PreviewState previewState = getPreviewState(grammarFile);
+		
+		// Check cache first
+		GrammarCacheEntry cacheEntry = grammarCache.get(grammarFileName);
+		if (cacheEntry != null && cacheEntry.isValid(grammarFile)) {
+			// Use cached grammars
+			synchronized (previewState) {
+				previewState.lg = cacheEntry.lexerGrammar;
+				previewState.g = cacheEntry.grammar;
+			}
+			return grammarFileName;
+		}
+		
 		Grammar[] grammars = ParsingUtils.loadGrammars(grammarFile, project);
 		if (grammars != null) {
 			synchronized (previewState) { // build atomically
 				previewState.lg = (LexerGrammar)grammars[0];
 				previewState.g = grammars[1];
 			}
+			// Update cache
+			grammarCache.put(grammarFileName, new GrammarCacheEntry(
+				grammars[1], (LexerGrammar)grammars[0], 
+				grammarFile.getModificationCount(), grammarFile.getLength()));
 		}
 		else {
 			synchronized (previewState) { // build atomically
 				previewState.lg = null;
 				previewState.g = null;
 			}
+			// Remove from cache if parsing failed
+			grammarCache.remove(grammarFileName);
 		}
 		return grammarFileName;
 	}
@@ -670,6 +726,46 @@ public class ANTLRv4PluginController implements ProjectComponent {
 				editorFileClosedEvent(file);
 			}
 		}
+	}
+
+	// Performance optimization methods
+	private void scheduleGrammarUpdate(VirtualFile grammarFile, ANTLRv4GrammarProperties properties) {
+		String filePath = grammarFile.getPath();
+
+		// Cancel the previous timer
+		Timer existingTimer = fileUpdateTimers.get(filePath);
+		if (existingTimer != null) {
+			existingTimer.stop();
+		}
+
+		// Create a new timer
+		Timer timer = new Timer(properties.getDebounceDelay(), e -> {
+			ApplicationManager.getApplication().executeOnPooledThread(() -> {
+				ApplicationManager.getApplication().runReadAction(() -> {
+					updateGrammarObjectsFromFile(grammarFile, true);
+					pendingUpdates.decrementAndGet();
+					
+					SwingUtilities.invokeLater(() -> {
+						if (previewPanel != null && (!properties.isDisablePreviewDuringBatch() || !isBatchOperation(properties.getBatchThreshold()))) {
+							previewPanel.grammarFileSaved(grammarFile);
+						}
+					});
+				});
+			});
+			fileUpdateTimers.remove(filePath);
+		});
+		timer.setRepeats(false);
+		
+		fileUpdateTimers.put(filePath, timer);
+		timer.start();
+	}
+
+	private boolean isBatchOperation(int batchThreshold) {
+		long currentTime = System.currentTimeMillis();
+		if (currentTime - lastBatchTime < BATCH_WINDOW) {
+			return pendingUpdates.get() >= batchThreshold;
+		}
+		return false;
 	}
 
 }

@@ -78,6 +78,19 @@ public class ANTLRv4GrammarProperties implements Cloneable {
     @OptionTag(converter = CaseChangingStrategyConverter.class)
     CaseChangingStrategy caseChangingStrategy = CaseChangingStrategy.LEAVE_AS_IS;
 
+    // Performance optimization settings
+    @Property
+    boolean enableBatchProcessing = true;
+
+    @Property
+    int debounceDelay = 500;
+
+    @Property
+    int batchThreshold = 3;
+
+    @Property
+    boolean disablePreviewDuringBatch = true;
+
     public ANTLRv4GrammarProperties() {
     }
 
@@ -92,6 +105,10 @@ public class ANTLRv4GrammarProperties implements Cloneable {
         this.generateListener = source.generateListener;
         this.generateVisitor = source.generateVisitor;
         this.caseChangingStrategy = source.caseChangingStrategy;
+        this.enableBatchProcessing = source.enableBatchProcessing;
+        this.debounceDelay = source.debounceDelay;
+        this.batchThreshold = source.batchThreshold;
+        this.disablePreviewDuringBatch = source.disablePreviewDuringBatch;
     }
 
     public boolean shouldAutoGenerateParser() {
@@ -128,6 +145,22 @@ public class ANTLRv4GrammarProperties implements Cloneable {
 
     public CaseChangingStrategy getCaseChangingStrategy() {
         return caseChangingStrategy;
+    }
+
+    public boolean isEnableBatchProcessing() {
+        return enableBatchProcessing;
+    }
+
+    public int getDebounceDelay() {
+        return debounceDelay;
+    }
+
+    public int getBatchThreshold() {
+        return batchThreshold;
+    }
+
+    public boolean isDisablePreviewDuringBatch() {
+        return disablePreviewDuringBatch;
     }
 
     public String resolveOutputDirName(Project project, VirtualFile contentRoot, String package_) {
